@@ -1,0 +1,10 @@
+# Build artifacts
+*.o
+bus_sim
+
+# macOS
+.DS_Store
+
+# Editor/IDE
+.vscode/
+.idea/
