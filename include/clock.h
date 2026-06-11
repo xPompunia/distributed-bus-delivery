@@ -1,7 +1,7 @@
 #pragma once
 #include <algorithm>
 
-// caller musi trzymać ctx_mutex – te funkcje nie są atomowe
+// the caller must hold ctx_mutex - these functions are not atomic
 inline int lamport_clock = 0;
 inline int my_pid        = 0;
 

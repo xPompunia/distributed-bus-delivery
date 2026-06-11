@@ -6,9 +6,9 @@
 
 constexpr int MAX_PROCS = 64;
 
-// Struktura wiadomości MPI niesie wszystkie potrzebne dane.
-// passengers[] + passenger_ts[]: lista pasażerów cyklu (RETURN, RELEASE od kierowcy)
-// target_ts: ts wpisu w kolejce wyznaczonego kierowcy (START_DRIVING)
+// A single MPI message structure carries all needed data.
+// passengers[] + passenger_ts[]: passenger list of a cycle (RETURN, RELEASE from the driver)
+// target_ts: queue-entry ts of the designated driver (START_DRIVING)
 struct Msg {
     int ts                       = 0;
     int bus                      = 0;
@@ -45,7 +45,7 @@ inline void register_msg_type() {
 inline void msg_send(int dest, int tag, Msg &msg) {
     msg.ts = clock_tick();
     MPI_Send(&msg, 1, MPI_MSG_TYPE, dest, tag, MPI_COMM_WORLD);
-    VLOG("-> tag=%d do pid=%d ts=%d bus=%d", tag, dest, msg.ts, msg.bus);
+    VLOG("-> tag=%d to pid=%d ts=%d bus=%d", tag, dest, msg.ts, msg.bus);
 }
 
 inline void msg_broadcast(int tag, Msg &msg, int n_procs) {

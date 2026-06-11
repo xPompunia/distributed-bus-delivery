@@ -14,7 +14,7 @@ void state_init(int n_procs) {
 }
 
 // ─────────────────────────────────────────────
-// Akcja: złożenie zamówienia (wywoływane z REST przez wątek główny)
+// Action: place an order (called from REST by the main thread)
 // ─────────────────────────────────────────────
 void action_make_order(int bus, int cargo) {
     std::lock_guard<std::mutex> lk(ctx_mutex);
@@ -34,18 +34,18 @@ void action_make_order(int bus, int cargo) {
     ctx.my_req_ts = m.ts;
     queue_insert(ctx.queues[bus], m.ts, my_pid, cargo);
 
-    LOG("Zlozylem zamowienie: bus=%d cargo=%d ts=%d", bus, cargo, ctx.my_req_ts);
+    LOG("Placed order: bus=%d cargo=%d ts=%d", bus, cargo, ctx.my_req_ts);
 }
 
 // ─────────────────────────────────────────────
-// SprawdzBus(b) – kluczowa procedura z opisu algorytmu
+// check_bus(b) – the core procedure of the algorithm
 //
-// Iteruje posortowaną WaitQueue[b] dodając cargo do load, dopóki load+cargo ≤ P.
-// Zatrzymuje się PO swoim pid. Bus jest PEŁNY jeśli load == P lub kolejne żądanie
-// by przekroczyło P. Kierowca = ostatni dodany pasażer (lub jeśli ja się nie
-// mieszczę, wysyłam START_DRIVING do ostatniego pasażera).
+// Iterates the sorted WaitQueue[b], adding cargo to load while load+cargo <= P.
+// Stops AFTER reaching our own pid. The bus is FULL when load == P or the next
+// request would exceed P. The driver is the last passenger added (or, if we do
+// not fit, we send START_DRIVING to the last passenger).
 // ─────────────────────────────────────────────
-void sprawdz_bus(int b) {
+void check_bus(int b) {
     if (b != ctx.my_bus) return;
     if (ctx.state != State::WAIT_BOARDING && ctx.state != State::WAIT_QUEUE)
         return;
@@ -67,7 +67,7 @@ void sprawdz_bus(int b) {
         const auto &e = q[i];
 
         if (load + e.cargo <= BUS_CAPACITY) {
-            // wchodzi do busa
+            // fits in the bus
             load += e.cargo;
             result.passengers[result.num_passengers]    = e.pid;
             result.passenger_ts[result.num_passengers]  = e.ts;
@@ -75,7 +75,7 @@ void sprawdz_bus(int b) {
             last_passenger    = e.pid;
             last_passenger_ts = e.ts;
 
-            // Bus pełny gdy load == P lub następne żądanie by przekroczyło P
+            // Bus is full when load == P or the next request would exceed P
             if (load == BUS_CAPACITY) {
                 bus_full = true;
             } else if (i + 1 < q.size() &&
@@ -85,10 +85,10 @@ void sprawdz_bus(int b) {
 
             if (e.pid == my_pid) {
                 my_in_passengers = true;
-                break;   // Az dotrę do swojego pid (i stop po swoim pidzie)
+                break;   // iterate until our own pid (and stop right after it)
             }
         } else {
-            // nie mieści się
+            // does not fit
             bus_full = true;
             if (e.pid == my_pid) {
                 i_overflowed = true;
@@ -99,68 +99,68 @@ void sprawdz_bus(int b) {
 
     if (my_in_passengers) {
         if (bus_full && last_passenger == my_pid) {
-            // Jestem ostatnim pasażerem zamykającego się cyklu → zostaję kierowcą
-            LOG("Bus %d pelny (load=%d/%d) – zostaję kierowcą", b, load, BUS_CAPACITY);
+            // I am the last passenger of a closing cycle -> I become the driver
+            LOG("Bus %d full (load=%d/%d) - becoming the driver", b, load, BUS_CAPACITY);
             do_drive(b);
         } else if (ctx.designated_driver) {
-            // START_DRIVING dotarło wcześniej (w WAIT_ACK), teraz po SprawdzBus jadę
-            LOG("Mialem pending START_DRIVING – jadę bus=%d", b);
+            // START_DRIVING arrived earlier (in WAIT_ACK); after check_bus we drive
+            LOG("Had a pending START_DRIVING - driving bus=%d", b);
             do_drive(b);
         } else if (bus_full) {
-            // Jestem pasażerem zamykającego się cyklu, czekam na powrót.
-            // Kierowca = last_passenger. Wysyłam mu START_DRIVING, by każdy obserwator
-            // mógł go „obudzić" niezależnie (lokalne kolejki mogą się różnić, więc
-            // dublujemy sygnał – odbiorca i tak filtruje po target_ts).
+            // I am a passenger of a closing cycle, waiting for the return.
+            // Driver = last_passenger. We send START_DRIVING so every observer
+            // can wake the driver independently (local queues may differ, so the
+            // signal is duplicated - the receiver filters by target_ts anyway).
             if (last_passenger != my_pid && last_passenger >= 0) {
                 Msg sd = result;
                 sd.target_ts = last_passenger_ts;
                 msg_send(last_passenger, MSG_START_DRIVING, sd);
-                VLOG("Wysylam START_DRIVING do pid=%d (target_ts=%d) bus=%d (load=%d)",
+                VLOG("Sending START_DRIVING to pid=%d (target_ts=%d) bus=%d (load=%d)",
                      last_passenger, last_passenger_ts, b, load);
             }
             if (ctx.state != State::WAIT_RETURN) {
                 ctx.state = State::WAIT_RETURN;
-                LOG("Mieszcze sie w busie %d (load=%d/%d) – czekam na powrot",
+                LOG("I fit in bus %d (load=%d/%d) - waiting for the return",
                     b, load, BUS_CAPACITY);
             }
         } else {
-            // Bus nie pełny – czekam na kolejnych pasażerów
+            // Bus not full yet - waiting for more passengers
             if (ctx.state != State::WAIT_BOARDING) {
                 ctx.state = State::WAIT_BOARDING;
-                LOG("Mieszcze sie w busie %d (load=%d/%d) – czekam na odjazd",
+                LOG("I fit in bus %d (load=%d/%d) - waiting for departure",
                     b, load, BUS_CAPACITY);
             }
         }
     } else if (i_overflowed) {
-        // Nie zmieściłem się – wysyłam START_DRIVING do ostatniego pasażera
+        // I did not fit - sending START_DRIVING to the last passenger
         if (last_passenger >= 0) {
             Msg sd = result;
             sd.target_ts = last_passenger_ts;
             msg_send(last_passenger, MSG_START_DRIVING, sd);
-            LOG("Wysylam START_DRIVING do pid=%d (target_ts=%d) bus=%d (load=%d/%d)",
+            LOG("Sending START_DRIVING to pid=%d (target_ts=%d) bus=%d (load=%d/%d)",
                 last_passenger, last_passenger_ts, b, load, BUS_CAPACITY);
         }
         if (ctx.state != State::WAIT_QUEUE) {
             ctx.state = State::WAIT_QUEUE;
-            LOG("Nie mieszcze sie w busie %d – czekam w kolejce", b);
+            LOG("I do not fit in bus %d - waiting in the queue", b);
         }
     } else {
-        // Ktoś przede mną zapełnił/przekroczył busa
+        // Someone ahead of me filled/overflowed the bus
         if (ctx.state != State::WAIT_QUEUE) {
             ctx.state = State::WAIT_QUEUE;
-            LOG("Ktos przede mna zapenil bus %d – czekam w kolejce", b);
+            LOG("Someone ahead of me filled bus %d - waiting in the queue", b);
         }
     }
 }
 
 // ─────────────────────────────────────────────
-// DRIVING – kurs i powrót
-// Wywoływane pod ctx_mutex. Ustawia stan REST przed powrotem.
+// DRIVING – the trip and the return
+// Called under ctx_mutex. Sets the state back to REST before returning.
 // ─────────────────────────────────────────────
 void do_drive(int bus) {
     ctx.state = State::DRIVING;
 
-    // Lokalna lista pasażerów (kierowca buduje ją na podstawie WŁASNEJ kolejki)
+    // Local passenger list (the driver builds it from its OWN queue)
     Msg trip;
     trip.bus = bus;
     trip.num_passengers = 0;
@@ -176,37 +176,38 @@ void do_drive(int bus) {
         if (e.pid == my_pid) break;
     }
 
-    LOG("==> JESTEM KIEROWCA busa %d z %d pasazerami (load=%d) – odjezdzam!",
+    LOG("==> I AM THE DRIVER of bus %d with %d passengers (load=%d) - departing!",
         bus, trip.num_passengers, load);
 
     int ms = DRIVE_TIME_MIN + rand() % (DRIVE_TIME_MAX - DRIVE_TIME_MIN + 1);
 
-    // jazda trwa kilka sekund – nie blokujemy comm_thread
+    // the trip takes a few seconds - do not block the comm thread
     ctx_mutex.unlock();
     usleep(ms * 1000);
     ctx_mutex.lock();
 
-    // RETURN niesie listę pasażerów (z ts) – każdy się sam pozna i wyśle RELEASE
+    // RETURN carries the passenger list (with ts) - everyone recognizes
+    // themselves and sends RELEASE
     msg_broadcast(MSG_RETURN, trip, ctx.n_procs);
 
-    // RELEASE od kierowcy: niesie też listę (pid,ts) – odbiorcy usuwają je
-    // atomowo, ale TYLKO gdy ts pasuje (passenger_ts), więc nie zniszczymy
-    // świeżych wpisów pasażerów po REST.
+    // RELEASE from the driver: also carries the (pid, ts) list - receivers
+    // remove the entries atomically, but ONLY when the ts matches
+    // (passenger_ts), so fresh entries made after REST are not destroyed.
     Msg rel = trip;
     msg_broadcast(MSG_RELEASE, rel, ctx.n_procs);
 
-    // Lokalnie usuwam siebie + wszystkich pasażerów
+    // Locally remove myself + all passengers
     for (int i = 0; i < trip.num_passengers; i++)
         queue_remove_by_pid_ts(ctx.queues[bus], trip.passengers[i], trip.passenger_ts[i]);
 
-    LOG("<== Wrocilem z kursu busa %d", bus);
+    LOG("<== Returned from the trip of bus %d", bus);
     ctx.state = State::REST;
     ctx.my_bus = -1;
     ctx.designated_driver = false;
 }
 
 // ─────────────────────────────────────────────
-// Handlery wiadomości (wywoływane z comm_loop pod ctx_mutex)
+// Message handlers (called from comm_loop under ctx_mutex)
 // ─────────────────────────────────────────────
 void handle_req(int sender, const Msg &m) {
     queue_insert(ctx.queues[m.bus], m.ts, sender, m.cargo);
@@ -215,11 +216,11 @@ void handle_req(int sender, const Msg &m) {
     ack.bus = m.bus;
     msg_send(sender, MSG_ACK, ack);
 
-    // Spec: WAIT_BOARDING + REQ → SprawdzBus.
-    // (W WAIT_QUEUE nie wywołujemy – nowy REQ trafia na koniec kolejki,
-    //  nie zmienia naszej pozycji.)
+    // Spec: WAIT_BOARDING + REQ -> check_bus.
+    // (Not called in WAIT_QUEUE - a new REQ lands at the end of the queue
+    //  and does not change our position.)
     if (ctx.state == State::WAIT_BOARDING && m.bus == ctx.my_bus)
-        sprawdz_bus(ctx.my_bus);
+        check_bus(ctx.my_bus);
 }
 
 void handle_ack(const Msg &m) {
@@ -228,25 +229,25 @@ void handle_ack(const Msg &m) {
 
     if (++ctx.ack_count < ctx.n_procs - 1) return;
 
-    LOG("Zebrano wszystkie ACK dla bus=%d", ctx.my_bus);
+    LOG("Collected all ACKs for bus=%d", ctx.my_bus);
 
     if (ctx.designated_driver) {
-        // START_DRIVING dotarło wcześniej – jedziemy od razu
+        // START_DRIVING arrived earlier - drive immediately
         do_drive(ctx.my_bus);
     } else {
-        // Standardowe wejście do oceny stanu
+        // Standard entry into state evaluation
         ctx.state = State::WAIT_BOARDING;
-        sprawdz_bus(ctx.my_bus);
+        check_bus(ctx.my_bus);
     }
 }
 
 void handle_start_driving(const Msg &m) {
-    // Sprawdzamy czy START_DRIVING jest aktualne: mój wpis w kolejce musi mieć
-    // ts == m.target_ts. W przeciwnym razie to spóźniony sygnał z poprzedniego
-    // cyklu (gdy zdążyłem już dostać towar i złożyć nowe zamówienie).
+    // Check whether the START_DRIVING is current: our queue entry must have
+    // ts == m.target_ts. Otherwise it is a late signal from a previous cycle
+    // (we already received our goods and placed a new order).
     int my_ts = queue_find_ts(ctx.queues[m.bus], my_pid);
     if (my_ts == -1 || my_ts != m.target_ts) {
-        VLOG("START_DRIVING zignorowany – bus=%d target_ts=%d my_ts=%d state=%d",
+        VLOG("START_DRIVING ignored - bus=%d target_ts=%d my_ts=%d state=%d",
              m.bus, m.target_ts, my_ts, static_cast<int>(ctx.state));
         return;
     }
@@ -254,25 +255,25 @@ void handle_start_driving(const Msg &m) {
 
     switch (ctx.state) {
         case State::WAIT_ACK:
-            // Jeszcze nie zebrałem ACK – zapamiętuję
+            // ACKs not collected yet - remember for later
             ctx.designated_driver = true;
-            VLOG("START_DRIVING przyszlo w WAIT_ACK – zapamietuje");
+            VLOG("START_DRIVING arrived in WAIT_ACK - remembering");
             break;
         case State::WAIT_BOARDING:
         case State::WAIT_QUEUE:
         case State::WAIT_RETURN:
-            LOG("Otrzymano START_DRIVING bus=%d – zostaję kierowcą", m.bus);
+            LOG("Received START_DRIVING bus=%d - becoming the driver", m.bus);
             do_drive(m.bus);
             break;
         default:
-            VLOG("START_DRIVING zignorowany – nieprawidlowy stan=%d",
+            VLOG("START_DRIVING ignored - invalid state=%d",
                  static_cast<int>(ctx.state));
             break;
     }
 }
 
 void handle_return(const Msg &m) {
-    // Czy jestem na liście pasażerów tego kursu?
+    // Am I on the passenger list of this trip?
     bool me_in = false;
     for (int i = 0; i < m.num_passengers; i++)
         if (m.passengers[i] == my_pid) { me_in = true; break; }
@@ -285,7 +286,7 @@ void handle_return(const Msg &m) {
         ctx.state != State::WAIT_RETURN)
         return;
 
-    LOG("Odebralem towary z busa %d – wysylam RELEASE i wracam do REST", m.bus);
+    LOG("Received my goods from bus %d - sending RELEASE and returning to REST", m.bus);
 
     Msg rel;
     rel.bus = m.bus;
@@ -298,25 +299,25 @@ void handle_return(const Msg &m) {
 }
 
 void handle_release(int sender, const Msg &m) {
-    // RELEASE od pasażera (handle_return): num_passengers==0 → usuwamy tylko nadawcę.
-    // RELEASE od kierowcy (do_drive): niesie listę pasażerów + passenger_ts –
-    // usuwamy ich wpisy TYLKO gdy ts się zgadza (chroni świeże wpisy po REST).
+    // RELEASE from a passenger (handle_return): num_passengers==0 -> remove only the sender.
+    // RELEASE from the driver (do_drive): carries the passenger list + passenger_ts -
+    // their entries are removed ONLY when the ts matches (protects fresh entries after REST).
     queue_remove(ctx.queues[m.bus], sender);
     for (int i = 0; i < m.num_passengers; i++) {
         if (m.passengers[i] == sender) continue;
         queue_remove_by_pid_ts(ctx.queues[m.bus],
                                m.passengers[i], m.passenger_ts[i]);
     }
-    VLOG("RELEASE od pid=%d bus=%d (z %d pasazerow)",
+    VLOG("RELEASE from pid=%d bus=%d (with %d passengers)",
          sender, m.bus, m.num_passengers);
 
     if (m.bus == ctx.my_bus &&
         (ctx.state == State::WAIT_BOARDING || ctx.state == State::WAIT_QUEUE))
-        sprawdz_bus(ctx.my_bus);
+        check_bus(ctx.my_bus);
 }
 
 // ─────────────────────────────────────────────
-// Pętla komunikacyjna (osobny wątek)
+// Communication loop (separate thread)
 // ─────────────────────────────────────────────
 void comm_loop() {
     while (true) {
@@ -333,7 +334,7 @@ void comm_loop() {
             case MSG_START_DRIVING: handle_start_driving(m);        break;
             case MSG_RETURN:        handle_return(m);               break;
             case MSG_RELEASE:       handle_release(sender, m);      break;
-            default: VLOG("Nieznany tag=%d od pid=%d", tag, sender);
+            default: VLOG("Unknown tag=%d from pid=%d", tag, sender);
         }
     }
 }

@@ -6,10 +6,10 @@
 
 extern std::mutex ctx_mutex;
 
-// ── Stany procesu ──
+// ── Process states ──
 enum class State { REST, WAIT_ACK, WAIT_BOARDING, WAIT_QUEUE, WAIT_RETURN, DRIVING };
 
-// ── Kontekst procesu ──
+// ── Process context ──
 struct ProcCtx {
     State state    = State::REST;
     int   n_procs  = 0;
@@ -19,7 +19,7 @@ struct ProcCtx {
     int my_req_ts  = 0;
     int ack_count  = 0;
 
-    // START_DRIVING mogło dotrzeć przed wszystkimi ACK → po zebraniu ACK od razu jedziemy
+    // START_DRIVING may arrive before all ACKs -> once ACKs are collected, drive immediately
     bool designated_driver = false;
 
     BusQueue queues[NUM_BUSES];
@@ -29,7 +29,7 @@ extern ProcCtx ctx;
 
 void state_init(int n_procs);
 void action_make_order(int bus, int cargo);
-void sprawdz_bus(int b);
+void check_bus(int b);
 void do_drive(int bus);
 void comm_loop();
 

@@ -5,7 +5,7 @@ SRCS = src/main.cpp src/state.cpp src/queue.cpp
 OBJS = $(SRCS:.cpp=.o)
 BIN  = bus_sim
 
-# Domyślne parametry dla uruchomienia na labnetach
+# Default parameters for running on the lab network
 HOSTS ?= lab-net-19,lab-net-20
 NP ?= 7
 

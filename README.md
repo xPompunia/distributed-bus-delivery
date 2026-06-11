@@ -1,87 +1,93 @@
-# Bus Simulation – Rozproszony algorytm Lamporta (C++17 + MPI)
+# distributed-bus-delivery
 
-## Opis problemu
+A distributed bus-delivery simulation in C++17 + MPI, built on Lamport logical
+clocks. Village residents order goods from a supermarket via shared buses;
+processes agree on seat allocation and driver election without any central
+coordinator.
 
-Mieszkańcy wsi (Dubaice Świętokrzyskie) zamawiają towary z supermarketu przez busy.
-Każdy bus ma pojemność `P`. Mieszkańcy wybierają bus i deklarują rozmiar cargo (`1..X`).
-Bus rusza gdy jest pełny (nikt więcej się nie zmieści). Kierowca wyznaczany jest
-deterministycznie na podstawie kolejności Lamporta – zostaje nim pasażer, który
-„domknął" busa (albo pierwszy, który się nie zmieścił, jeśli bus nie wypełnił się idealnie).
+## Problem
 
-## Struktura projektu
+Residents order goods delivered by buses, each with capacity `P`. A resident
+picks a bus and declares a cargo size (`1..X`). A bus departs once it is full
+(nobody else fits). The driver is chosen deterministically from the Lamport
+ordering: the passenger who "closed" the bus (or, if the bus did not fill up
+exactly, the first one who did not fit designates the last passenger that did).
+
+## Project structure
 
 ```
-bus_cpp/
-├── include/
-│   ├── config.h      – stałe konfiguracyjne (constexpr)
-│   ├── clock.h       – zegar Lamporta + makra LOG/VLOG  (inline, bez .cpp)
-│   ├── messages.h    – struct Msg, MPI datatype, send/recv (inline, bez .cpp)
-│   └── state.h       – enum class State, QueueEntry, ProcCtx, prototypy
-└── src/
-    ├── state.cpp     – cały algorytm: queue_*, check_bus, handle_*, do_drive, comm_loop
-    └── main.cpp      – MPI init, rejestracja typu, wątki, pętla mieszkańca
+include/
+  config.h      - simulation constants (constexpr)
+  clock.h       - Lamport clock (inline, header-only)
+  log.h         - LOG/VLOG macros with per-process colors
+  messages.h    - Msg struct, MPI datatype, send/recv helpers (header-only)
+  queue.h       - QueueEntry sorted by (ts, pid), BusQueue prototypes
+  state.h       - State enum, ProcCtx, handler prototypes
+src/
+  main.cpp      - MPI init, datatype registration, threads, resident loop
+  queue.cpp     - request-queue operations
+  state.cpp     - the algorithm: check_bus, do_drive, message handlers, comm_loop
 ```
 
-## Parametry (include/config.h)
+## Parameters (include/config.h)
 
-| Stała           | Domyślnie | Opis                         |
-|-----------------|-----------|------------------------------|
-| `NUM_BUSES`     | 2         | Liczba busów (B)             |
-| `BUS_CAPACITY`  | 10        | Pojemność busa (P)           |
-| `MAX_CARGO`     | 4         | Maks. cargo mieszkańca (X)   |
-| `MIN_CARGO`     | 1         | Min. cargo mieszkańca        |
-| `VERBOSE`       | true      | Szczegółowe logi (false=wyłącz) |
+| Constant       | Default | Description                     |
+|----------------|---------|---------------------------------|
+| `NUM_BUSES`    | 2       | Number of buses (B)             |
+| `BUS_CAPACITY` | 5       | Bus capacity (P)                |
+| `MAX_CARGO`    | 5       | Max cargo per resident (X)      |
+| `MIN_CARGO`    | 3       | Min cargo per resident          |
+| `VERBOSE`      | true    | Detailed logs (false = off)     |
 
-## Budowanie i uruchomienie
+## Building and running
 
 ```bash
-make              # kompilacja
-make run          # mpirun -np 4 ./bus_sim
-mpirun -np 8 ./bus_sim   # więcej procesów
-make clean        # usuń pliki obiektowe i binarny
+make                     # compile
+make run                 # mpirun -np 4 ./bus_sim
+mpirun -np 8 ./bus_sim   # more processes
+make clean               # remove objects and the binary
 ```
 
-Wymagania: `mpicxx` (OpenMPI lub MPICH), kompilator z C++17, `libpthread`.
+Requirements: `mpicxx` (OpenMPI or MPICH), a C++17 compiler, `libpthread`.
 
-## Architektura wątków
+## Thread architecture
 
-Każdy proces MPI uruchamia dwa wątki:
+Each MPI process runs two threads:
 
-- **Wątek główny** – logika mieszkańca: odpoczynek → `action_make_order()` → czekanie na `REST`.
-- **Wątek komunikacyjny** – `comm_loop()`: blokuje się na `MPI_Recv` i obsługuje wszystkie
-  przychodzące wiadomości, modyfikuje `ctx.state`.
+- **Main thread** – resident logic: rest → `action_make_order()` → wait for `REST`.
+- **Communication thread** – `comm_loop()`: blocks on `MPI_Recv` and handles all
+  incoming messages, modifying `ctx.state`.
 
-Użyto `MPI_THREAD_FUNNELED` – MPI wywoływane wyłącznie z wątku komunikacyjnego
-(po inicjalizacji w `main`). Synchronizacja między wątkami odbywa się przez `volatile`
-odczyt `ctx.state` w wątku głównym + `usleep` spin-wait.
+MPI is initialized with `MPI_THREAD_MULTIPLE`; shared state is guarded by
+`ctx_mutex`, and the main thread polls a locked snapshot of `ctx.state`.
 
-## Algorytm (skrót)
+## Algorithm (overview)
 
 ```
 REST
  └─ action_make_order()  →  REQ broadcast  →  WAIT_ACK
       └─ n-1 ACK  →  check_bus()
-           ├─ mieści się, load == P   →  DRIVING  →  REST
-           ├─ mieści się, load < P    →  WAIT_BOARDING
-           │    └─ START_DRIVING      →  DRIVING  →  REST
-           └─ nie mieści się (pierwszy)  →  wyślij START_DRIVING  →  WAIT_QUEUE
-                └─ RELEASE od pasażerów  →  check_bus()  →  ...
+           ├─ I fit, load == P   →  DRIVING  →  REST
+           ├─ I fit, load < P    →  WAIT_BOARDING
+           │    └─ START_DRIVING →  DRIVING  →  REST
+           └─ I don't fit (first overflow)  →  send START_DRIVING  →  WAIT_QUEUE
+                └─ RELEASE from passengers  →  check_bus()  →  ...
 ```
 
-Pasażerowie po odebraniu `RETURN` wysyłają `RELEASE` i wracają do `REST`.
-Procesy w `WAIT_QUEUE` wznawiają `check_bus` po każdym `RELEASE`.
+Passengers send `RELEASE` after receiving `RETURN` and go back to `REST`.
+Processes in `WAIT_QUEUE` re-run `check_bus` after every `RELEASE`.
 
-## Typy wiadomości
+## Message types
 
-| Tag               | Kierunek          | Opis                                              |
-|-------------------|-------------------|---------------------------------------------------|
-| `MSG_REQ`         | broadcast         | Żądanie miejsca w busie (ts, bus, cargo)          |
-| `MSG_ACK`         | unicast (odpowiedź) | Potwierdzenie REQ                               |
-| `MSG_START_DRIVING` | unicast         | Wyznaczenie kierowcy przez pierwszego który się nie zmieścił |
-| `MSG_RETURN`      | broadcast         | Kierowca wrócił z towarem (lista pasażerów)       |
-| `MSG_RELEASE`     | broadcast         | Usunięcie swojego REQ z kolejek innych procesów   |
+| Tag                 | Direction         | Description                                          |
+|---------------------|-------------------|------------------------------------------------------|
+| `MSG_REQ`           | broadcast         | Request for a seat on a bus (ts, bus, cargo)         |
+| `MSG_ACK`           | unicast (reply)   | Acknowledgement of a REQ                             |
+| `MSG_START_DRIVING` | unicast           | Driver designation by the first process that overflowed |
+| `MSG_RETURN`        | broadcast         | Driver returned with the goods (passenger list)      |
+| `MSG_RELEASE`       | broadcast         | Removes the sender's REQ from other processes' queues |
 
-## Złożoność
+## Complexity
 
-- **Komunikacyjna:** O(n) wiadomości na żądanie (REQ + n-1 ACK + ew. START_DRIVING + RETURN + RELEASE).
-- **Czasowa:** O(1) rund logicznych (REQ → ACK to jedna runda).
+- **Messages:** O(n) per request (REQ + n-1 ACK + possibly START_DRIVING + RETURN + RELEASE).
+- **Time:** O(1) logical rounds (REQ → ACK is a single round).
